@@ -332,7 +332,7 @@ rewrite.
   transforms and instancing that this adapter cannot see, so registering one
   would record wrong bounds and part identity rather than none; `.glb`/`.gltf`
   must be refused, leaving nothing half-registered.
-- `test_mesh_registration_records_the_indexing_profile[ply|obj|stl]` /
+- `test_mesh_registration_records_the_indexing_profile[ply|obj|stl|off]` /
   `test_las_registration_records_the_indexing_profile` — a content hash proves
   the source bytes, not how a reader turns them into element 0, 1, 2. Each
   adapter must record the convention it used.
@@ -340,7 +340,7 @@ rewrite.
   part under two conventions would repoint every membership without changing
   a single stored index, so it is refused like any other conflicting
   re-registration.
-- `test_known_geometries_write_the_rows_register_mesh_asset_writes[ply|obj]` —
+- `test_known_geometries_write_the_rows_register_mesh_asset_writes[ply|obj|off]` —
   `register_mesh_asset_with_geometries`, given the facts `register_mesh_asset`
   reads, writes the same asset, parts and extent, metadata included, except
   for `facts_source` (`"caller"`) and `streamed` (null). Re-registering with
@@ -895,6 +895,26 @@ selection over a 10 GB point cloud is hundreds of millions of them).
   file that would decompose differently is refused, not guessed at.
 - `test_streaming_an_unsupported_format_is_refused` — `.stl` has no streaming
   reader; say so instead of returning a wrong answer.
+- `test_off_face_index_is_the_face_record` — face *i* of an OFF file is its
+  *i*-th face record, a quad or a polygon counting as one: a quad, a triangle
+  and a pentagon register as 3 faces (trimesh would load 6, the triangle
+  first). Pins the profile `usap:off-face-record-order-v1`, the media type
+  `application/octet-stream` with `"format": "off"`, and that the reader, not
+  trimesh, read the file.
+- `test_off_is_never_loaded_through_trimesh` — `stream=False` on an OFF file
+  would mean trimesh's face order, so it is refused, not ignored, and nothing
+  is registered.
+- `test_off_of_triangles_matches_what_trimesh_reads` — for triangles alone the
+  two orders agree, so the reader's face count and bounds must be trimesh's.
+- `test_off_forms_are_read_alike[plain|counts-on-keyword-line|comments-and-blank-lines|coff|noff|coloured-faces]`
+  — the forms the format allows (counts on the keyword line or the next,
+  comments, blank lines, values after x y z, colours after a face's indices)
+  give the same face count and bounds.
+- `test_malformed_or_unsupported_off_is_refused[...]` — binary OFF, `4OFF`,
+  `nOFF`, a non-OFF file, a missing count line, fewer faces or vertices than
+  declared, a short face record, a non-numeric coordinate: `USAPError`,
+  nothing registered. A file whose index space is not the declared one cannot
+  be annotated against.
 
 ## GIS interoperability — `test_gpkg_interop.py`
 

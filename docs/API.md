@@ -56,7 +56,7 @@ File adapters, for when you want the counts read off the file instead:
 | Call | Does |
 |---|---|
 | `register_las_asset(pkg, las_path, uri=None, compute_hash=True)` | register a LAS/LAZ cloud; one part, point-record order |
-| `register_mesh_asset(pkg, mesh_path, representation_name=..., lod=None, stream=None)` | register an `.obj`/`.ply`/`.stl` mesh; one part per geometry |
+| `register_mesh_asset(pkg, mesh_path, representation_name=..., lod=None, stream=None)` | register an `.obj`/`.ply`/`.stl`/`.off` mesh; one part per geometry (`.off`: always USAP's own reader, one part) |
 | `register_mesh_asset_with_geometries(pkg, mesh_path, geometries, representation_name=..., lod=None, uri=None, compute_hash=True)` | the same rows from `(name, face_count, bounds)` per geometry that the caller already has; the file is read only for its hash. The caller guarantees face *i* is the *i*-th face record of the file |
 
 > Registering through `register_asset` + `register_asset_part` from the code that

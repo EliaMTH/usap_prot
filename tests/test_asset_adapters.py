@@ -153,6 +153,7 @@ def test_gltf_mesh_registration_is_refused(tmp_path: Path) -> None:
         ("tiny.ply", "usap:ply-face-record-order-v1"),
         ("tiny.obj", "usap:obj-face-record-order-v1"),
         ("tiny.stl", "usap:stl-face-record-order-v1"),
+        ("tiny.off", "usap:off-face-record-order-v1"),
     ],
 )
 def test_mesh_registration_records_the_indexing_profile(
@@ -265,7 +266,7 @@ def _rows(pkg: USAPPackage) -> dict[str, list[dict]]:
     }
 
 
-@pytest.mark.parametrize("filename", ["tiny.ply", "tiny.obj"])
+@pytest.mark.parametrize("filename", ["tiny.ply", "tiny.obj", "tiny.off"])
 def test_known_geometries_write_the_rows_register_mesh_asset_writes(
     tmp_path: Path, filename: str
 ) -> None:

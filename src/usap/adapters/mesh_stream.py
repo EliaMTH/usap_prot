@@ -7,18 +7,23 @@ derived 2D extent for the GIS layer). ``trimesh.load`` materializes the whole
 mesh to produce them, which for a 10 GB city mesh means 10-20 GB of RAM for
 two numbers per part.
 
-These readers stream instead: a PLY face count comes straight out of the
-header, and bounds come from one pass over the vertex block. Nothing here
+These readers stream instead: a PLY or OFF face count comes straight out of
+the header, and bounds come from one pass over the vertex block. Nothing here
 builds a face array.
 
-Scope is deliberately narrow — PLY and OBJ, one part per file. trimesh splits
-a grouped OBJ into one geometry per ``o``/``g`` group, and ``part_path`` is
-what annotations bind to, so a file that would decompose differently is
+Scope is deliberately narrow — PLY, OBJ and OFF, one part per file. trimesh
+splits a grouped OBJ into one geometry per ``o``/``g`` group, and ``part_path``
+is what annotations bind to, so a file that would decompose differently is
 refused rather than silently registered under a different part identity.
+
+OFF is the one format read *only* here, whatever its size: trimesh turns the
+quads and polygons of an OFF file into triangles and moves them after the
+file's triangles, so its face i is not the file's i-th face record.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -309,6 +314,122 @@ def read_obj_part(path: Path) -> StreamedMeshPart:
     return StreamedMeshPart("default", face_count, *bounds)
 
 
+# The 3D ASCII variants of the OFF keyword: optional ST (texture
+# coordinates), C (colour) and N (normal) prefixes, which only add values
+# after x y z on each vertex line. 4OFF (homogeneous coordinates) and nOFF
+# (any dimension) put something else in the first three values.
+_OFF_KEYWORD = re.compile(r"(ST)?C?N?OFF")
+
+
+def _off_records(handle):
+    """Token lists of an OFF file: '#' comments and blank lines dropped."""
+    for line in handle:
+        tokens = line.split("#", 1)[0].split()
+
+        if tokens:
+            yield tokens
+
+
+def read_off_part(path: Path) -> StreamedMeshPart:
+    """
+    Read face count and bounds from an ASCII OFF file in one streaming pass.
+
+    The face count is the number of face records, whatever the number of
+    vertices of each: face i is the i-th face record of the file
+    (usap:off-face-record-order-v1). Every face record must be there, one per
+    line; a file with fewer vertices or faces than its header declares is
+    refused, since its index space would not be the declared one.
+
+    Accepted: OFF and its 3D variants (ST, C, N prefixes; extra values after
+    x y z are ignored), comments, blank lines, and the counts either on the
+    keyword line or on the next one. Refused: binary OFF, 4OFF and nOFF.
+    """
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        records = _off_records(handle)
+        first = next(records, None)
+
+        if first is None or not first[0].endswith("OFF"):
+            raise USAPError(f"Not an OFF file (missing 'OFF' keyword): {path.name}.")
+
+        keyword, counts = first[0], first[1:]
+
+        if counts and counts[0].upper() == "BINARY":
+            raise USAPError(
+                f"Binary OFF is not supported: {path.name}. Write it as ASCII OFF."
+            )
+
+        if not _OFF_KEYWORD.fullmatch(keyword):
+            raise USAPError(
+                f"Unsupported OFF variant {keyword!r} in {path.name}: only 3D "
+                "OFF (with optional ST, C, N prefixes) is read; 4OFF and nOFF "
+                "do not carry x y z as their first three values."
+            )
+
+        if not counts:
+            counts = next(records, [])
+
+        try:
+            vertex_count, face_count = int(counts[0]), int(counts[1])
+        except (IndexError, ValueError):
+            raise USAPError(
+                f"Malformed OFF: {path.name} has no 'vertices faces [edges]' "
+                "count line."
+            ) from None
+
+        if vertex_count < 0 or face_count < 0:
+            raise USAPError(f"Malformed OFF: negative counts in {path.name}.")
+
+        def chunks():
+            remaining = vertex_count
+
+            while remaining > 0:
+                take = min(remaining, _VERTEX_CHUNK)
+                rows = []
+
+                for _ in range(take):
+                    tokens = next(records, None)
+
+                    if tokens is None or len(tokens) < 3:
+                        raise USAPError(
+                            f"Malformed OFF: {path.name} has fewer vertices "
+                            "than declared, or a vertex without x y z."
+                        )
+
+                    rows.append([float(value) for value in tokens[:3]])
+
+                remaining -= take
+                yield np.asarray(rows, dtype=np.float64)
+
+        try:
+            bounds = _bounds_from_chunks(chunks())
+        except ValueError:
+            raise USAPError(
+                f"Malformed OFF: a vertex of {path.name} is not three numbers."
+            ) from None
+
+        for index in range(face_count):
+            tokens = next(records, None)
+
+            if tokens is None:
+                raise USAPError(
+                    f"Malformed OFF: {path.name} declares {face_count} faces "
+                    f"and holds {index}."
+                )
+
+            try:
+                size = int(tokens[0])
+            except ValueError:
+                size = -1
+
+            if size < 1 or len(tokens) < size + 1:
+                raise USAPError(
+                    f"Malformed OFF: face record {index} of {path.name} is not "
+                    "'n v1 ... vn'."
+                )
+
+    return StreamedMeshPart("default", face_count, *bounds)
+
+
 def read_streamed_parts(path: Path) -> list[StreamedMeshPart]:
     """
     Stream the registration facts out of a mesh file, or raise if its format
@@ -322,7 +443,10 @@ def read_streamed_parts(path: Path) -> list[StreamedMeshPart]:
     if suffix == ".obj":
         return [read_obj_part(path)]
 
+    if suffix == ".off":
+        return [read_off_part(path)]
+
     raise USAPError(
-        f"No streaming reader for {suffix!r} meshes (only .ply and .obj). "
-        "Pass stream=False to load the file in full."
+        f"No streaming reader for {suffix!r} meshes (only .ply, .obj and "
+        ".off). Pass stream=False to load the file in full."
     )

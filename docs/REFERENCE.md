@@ -5,7 +5,7 @@ USAP is a prototype Python package and SQLite/GeoPackage-style data model for st
 The current prototype bundles adapters for:
 
 - **LAS/LAZ point clouds** using stable point indices.
-- **Mesh files** (`.obj`/`.ply`/`.stl`) using stable face indices.
+- **Mesh files** (`.obj`/`.ply`/`.stl`/`.off`) using stable face indices.
 - **CityGML semantic objects** using imported `gml:id` / object identifiers.
 
 However, any asset with stable integer-indexed elements of one of the four kinds — point, face, vertex, or feature (`feature` is declared but not yet exercised) — can be declared directly via `register_asset` + `register_asset_part`, without an adapter.
@@ -147,7 +147,7 @@ is for.
 
 ### 3D Asset
 
-An external file registered in USAP, like a LAS/LAZ point cloud or an OBJ/PLY/STL mesh. USAP stores the path, kind, media type, optional content hash, and metadata.
+An external file registered in USAP, like a LAS/LAZ point cloud or an OBJ/PLY/STL/OFF mesh. USAP stores the path, kind, media type, optional content hash, and metadata.
 
 The content hash is stored canonically as `algorithm:digest` — e.g.
 `sha256:a48f...`. The algorithm is part of the stored value because
@@ -1648,7 +1648,7 @@ what the file said.
 
 ## Mesh support
 
-The mesh adapter reads **`.obj`, `.ply` and `.stl`** and is not limited to
+The mesh adapter reads **`.obj`, `.ply`, `.stl` and `.off`** and is not limited to
 LoD1/LoD2: building meshes, city triangulations, TIN terrain, photogrammetry
 or simulation meshes all register the same way. Two conditions:
 
@@ -1664,6 +1664,28 @@ geometry at several nodes, so reading the geometries alone yields bounds in
 the wrong place and one asset part where the scene has several instances —
 wrong data rather than missing data. Export with transforms baked in, or wait
 for scene-graph support (see the future-work notes).
+
+**OFF** (ASCII, with the optional `ST`, `C`, `N` prefixes) is read only by
+USAP's own reader, whatever its size, and registered with
+`usap:off-face-record-order-v1`: face *i* is the *i*-th face record of the
+file, a quad or a polygon counting as one. trimesh is never used for it,
+because it splits quads and polygons into triangles and moves them after the
+file's triangles, so its face *i* is not the file's; `stream=False` on an OFF
+file raises. A file with fewer vertices or faces than its header declares is
+refused, and so are binary OFF, `4OFF` and `nOFF`. OFF has no registered media
+type: the asset records `application/octet-stream`, and `"format": "off"` in
+its metadata.
+
+**Warning — OBJ and PLY with quads or polygons.** The face-record convention
+(`usap:obj-face-record-order-v1`, `usap:ply-face-record-order-v1`) holds on the
+streaming path only. Loaded with trimesh (`stream=False`, or a file under the
+threshold) the same file is counted in triangles: an OBJ quad becomes two
+faces in place, and a PLY's quads and polygons become triangles moved after
+the file's own triangles. One file can therefore register with two different
+index spaces depending on its size or on `stream`, and the recorded profile
+does not describe the loaded one. Until this is resolved, register OBJ and PLY
+meshes made of triangles only, or always register a given file through the
+same path. Triangle-only files are unaffected, and STL holds triangles only.
 
 ### Large meshes
 
@@ -1689,8 +1711,9 @@ face counts and bounds:
 | `stream=False` (trimesh load) | 2.40 s | 758 MB |
 | `stream=True` | 0.68 s | 121 MB |
 
-Streaming readers exist for **`.ply`** (ASCII and binary) and **`.obj`** only,
-and treat one file as one part. Two cases raise instead of guessing:
+Streaming readers exist for **`.ply`** (ASCII and binary), **`.obj`** and
+**`.off`** (ASCII; for OFF the only reader, see above) only, and treat one file
+as one part. Two cases raise instead of guessing:
 
 - an OBJ carrying several `o`/`g` groups — a normal load would split it into
   one part per group, and annotations bind to part names, so the same file

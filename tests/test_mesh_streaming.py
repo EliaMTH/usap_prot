@@ -11,6 +11,7 @@ would silently change what an element index means.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -164,3 +165,173 @@ def test_streaming_an_unsupported_format_is_refused(tmp_path: Path) -> None:
                 representation_name="grid",
                 stream=True,
             )
+
+
+# ---------------------------------------------------------------------------
+# OFF: registered only through USAP's own reader
+# ---------------------------------------------------------------------------
+
+# A quad, a triangle and a pentagon: three face records, which trimesh would
+# load as six triangles, the file's triangle first.
+_MIXED_OFF = (
+    "OFF\n"
+    "7 3 0\n"
+    "0 0 0\n1 0 0\n1 1 0\n0 1 0\n2 0 0\n2 1 5\n0.5 2 1\n"
+    "4 0 1 2 3\n"
+    "3 1 4 2\n"
+    "5 2 4 5 6 3\n"
+)
+
+# The same two triangles written in the forms the OFF format allows.
+_TWO_TRIANGLES = "0 0 0\n1 0 0\n1 2 0\n0 2 3\n"
+
+
+def _off_forms() -> list:
+    vertices = _TWO_TRIANGLES.splitlines()
+    coloured = [f"{v} 255 0 0 255" for v in vertices]
+    with_normals = [f"{v} 0 0 1" for v in vertices]
+    faces = "3 0 1 2\n3 0 2 3\n"
+
+    return [
+        pytest.param("OFF\n4 2 0\n" + _TWO_TRIANGLES + faces, id="plain"),
+        pytest.param("OFF 4 2 0\n" + _TWO_TRIANGLES + faces, id="counts-on-keyword-line"),
+        pytest.param(
+            "# written by hand\nOFF\n\n# counts\n4 2 0\n"
+            + "".join(f"{v}  # vertex\n" for v in vertices)
+            + "\n3 0 1 2\n# a comment between faces\n3 0 2 3\n",
+            id="comments-and-blank-lines",
+        ),
+        pytest.param("COFF\n4 2 0\n" + "\n".join(coloured) + "\n" + faces, id="coff"),
+        pytest.param("NOFF\n4 2 0\n" + "\n".join(with_normals) + "\n" + faces, id="noff"),
+        pytest.param(
+            "OFF\n4 2 0\n" + _TWO_TRIANGLES + "3 0 1 2 255 0 0\n3 0 2 3 0 255 0\n",
+            id="coloured-faces",
+        ),
+    ]
+
+
+def test_off_face_index_is_the_face_record(tmp_path: Path) -> None:
+    # Face i of an OFF file is its i-th face record, a quad or a polygon
+    # counting as one (usap:off-face-record-order-v1). trimesh disagrees twice:
+    # it splits the quad and the pentagon into triangles and moves them after
+    # the file's triangle, so an OFF file is never registered through it.
+    mesh_path = tmp_path / "mixed.off"
+    mesh_path.write_text(_MIXED_OFF, encoding="utf-8")
+
+    with make_pkg(tmp_path) as pkg:
+        result = register_mesh_asset(pkg, mesh_path, representation_name="mixed")
+        part = result.parts[0]
+
+        assert result.total_face_count == part.face_count == 3
+        assert [part.minx, part.miny, part.minz, part.maxx, part.maxy, part.maxz] == [
+            0.0, 0.0, 0.0, 2.0, 2.0, 5.0,
+        ]
+
+        asset = pkg.conn.execute(
+            "SELECT media_type, metadata_json FROM usap_asset"
+        ).fetchone()
+        profile = pkg.conn.execute(
+            "SELECT indexing_profile FROM usap_asset_part"
+        ).fetchone()["indexing_profile"]
+
+        assert profile == "usap:off-face-record-order-v1"
+        # No registered media type exists for OFF; the format is in the metadata.
+        assert asset["media_type"] == "application/octet-stream"
+        metadata = json.loads(asset["metadata_json"])
+        assert metadata["format"] == "off"
+        assert metadata["streamed"] is True
+
+
+def test_off_is_never_loaded_through_trimesh(tmp_path: Path) -> None:
+    # stream=False would mean trimesh, whose face order is not the file's for
+    # anything but triangles. Asking for it is refused rather than ignored.
+    mesh_path = tmp_path / "mixed.off"
+    mesh_path.write_text(_MIXED_OFF, encoding="utf-8")
+
+    with make_pkg(tmp_path) as pkg:
+        with pytest.raises(USAPError, match="read only by USAP's own reader"):
+            register_mesh_asset(
+                pkg, mesh_path, representation_name="mixed", stream=False
+            )
+
+        assert pkg.list_assets() == []
+
+
+def test_off_of_triangles_matches_what_trimesh_reads(tmp_path: Path) -> None:
+    # For triangles alone the file order and trimesh's agree, so the reader's
+    # count and bounds must be trimesh's too.
+    mesh_path = tmp_path / "grid.off"
+    _write_grid_mesh(mesh_path)
+    loaded = trimesh.load(str(mesh_path), process=False)
+
+    with make_pkg(tmp_path) as pkg:
+        part = register_mesh_asset(pkg, mesh_path, representation_name="grid").parts[0]
+
+    assert part.face_count == len(loaded.faces) == 242
+    assert [part.minx, part.miny, part.minz, part.maxx, part.maxy, part.maxz] == (
+        pytest.approx(loaded.bounds.ravel().tolist())
+    )
+
+
+@pytest.mark.parametrize("text", _off_forms())
+def test_off_forms_are_read_alike(tmp_path: Path, text: str) -> None:
+    # Counts on the keyword line or the next one, comments, blank lines,
+    # colours and normals after x y z, colours after a face's indices: the
+    # same two faces and the same bounds every time.
+    from usap.adapters.mesh_stream import read_off_part
+
+    mesh_path = tmp_path / "two.off"
+    mesh_path.write_text(text, encoding="utf-8")
+
+    part = read_off_part(mesh_path)
+
+    assert part.face_count == 2
+    assert (part.minx, part.miny, part.minz, part.maxx, part.maxy, part.maxz) == (
+        0.0, 0.0, 0.0, 1.0, 2.0, 3.0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        pytest.param("OFF BINARY\n4 2 0\n", "Binary OFF", id="binary"),
+        pytest.param("4OFF\n4 2 0\n", "Unsupported OFF variant", id="4off"),
+        pytest.param("nOFF\n3\n4 2 0\n", "Unsupported OFF variant", id="noff-dimension"),
+        pytest.param("ply\nformat ascii 1.0\n", "Not an OFF file", id="not-off"),
+        pytest.param("OFF\n", "count line", id="no-counts"),
+        pytest.param(
+            "OFF\n4 3 0\n" + _TWO_TRIANGLES + "3 0 1 2\n3 0 2 3\n",
+            "declares 3 faces and holds 2",
+            id="fewer-faces",
+        ),
+        pytest.param(
+            "OFF\n4 2 0\n0 0 0\n1 0 0\n1 2 0\n0 2\n3 0 1 2\n3 0 2 3\n",
+            "fewer vertices than declared, or a vertex without x y z",
+            id="short-vertex",
+        ),
+        pytest.param(
+            "OFF\n4 2 0\n" + _TWO_TRIANGLES + "4 0 1 2\n3 0 2 3\n",
+            "face record 0",
+            id="short-face",
+        ),
+        pytest.param(
+            "OFF\n4 2 0\n0 0 0\n1 0 x\n1 2 0\n0 2 3\n3 0 1 2\n3 0 2 3\n",
+            "is not three numbers",
+            id="non-numeric-vertex",
+        ),
+    ],
+)
+def test_malformed_or_unsupported_off_is_refused(
+    tmp_path: Path, text: str, message: str
+) -> None:
+    # A file whose index space is not the one its header declares, or whose
+    # first three vertex values are not x y z, cannot be registered: nothing
+    # is written.
+    mesh_path = tmp_path / "bad.off"
+    mesh_path.write_text(text, encoding="utf-8")
+
+    with make_pkg(tmp_path) as pkg:
+        with pytest.raises(USAPError, match=message):
+            register_mesh_asset(pkg, mesh_path, representation_name="bad")
+
+        assert pkg.list_assets() == []

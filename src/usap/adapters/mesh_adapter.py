@@ -82,6 +82,8 @@ def _guess_mesh_media_type(path: Path) -> str:
     if suffix == ".stl":
         return "model/stl"
 
+    # OFF has no registered media type; the asset's "format" metadata says
+    # "off".
     return "application/octet-stream"
 
 
@@ -92,7 +94,13 @@ _INDEXING_PROFILE_BY_SUFFIX = {
     ".obj": "usap:obj-face-record-order-v1",
     ".ply": "usap:ply-face-record-order-v1",
     ".stl": "usap:stl-face-record-order-v1",
+    ".off": "usap:off-face-record-order-v1",
 }
+
+# Formats only USAP's own reader registers, whatever their size: trimesh
+# triangulates their quads and polygons and moves them after the triangles,
+# so its face i is not the file's i-th face record.
+_OWN_READER_ONLY_SUFFIXES = {".off"}
 
 
 def _indexing_profile_for(path: Path) -> str | None:
@@ -320,7 +328,7 @@ def register_mesh_asset(
     stream: bool | None = None,
 ) -> MeshRegistrationResult:
     """
-    Register a mesh file (.obj / .ply / .stl) as USAP face-indexable parts.
+    Register a mesh file (.obj / .ply / .stl / .off) as USAP face-indexable parts.
 
     Prototype convention:
         one mesh file = one USAP asset
@@ -341,12 +349,27 @@ def register_mesh_asset(
     produce two numbers per part. Pass stream=True/False to decide explicitly;
     see mesh_stream for what the streaming readers do and do not accept.
 
+    .off files are always read by USAP's own reader (stream=False raises):
+    trimesh triangulates and reorders their quads and polygons, so its face
+    order is not the file's.
+
     compute_hash=True re-reads the whole file to SHA-256 it. That is minutes
     on a 10 GB asset, and it is what makes a later change detectable
     (validate_report(level="external")); pass False to skip it knowingly.
     """
     path = Path(mesh_path)
     _check_mesh_path(path)
+
+    if path.suffix.lower() in _OWN_READER_ONLY_SUFFIXES:
+        if stream is False:
+            raise USAPError(
+                f"{path.name}: {path.suffix.lower()} meshes are read only by "
+                "USAP's own reader (stream=True or None). trimesh would "
+                "triangulate and reorder their quads and polygons, so its face "
+                "i would not be the file's i-th face record."
+            )
+
+        stream = True
 
     if stream is None:
         stream = path.stat().st_size > MESH_STREAM_THRESHOLD_BYTES
@@ -427,7 +450,7 @@ def register_mesh_asset_with_geometries(
     written against, and nothing here can check it.** The caller guarantees
     the SDK's convention, the one the indexing_profile records: face i is the
     i-th face record of the file, in file order
-    (usap:obj-face-record-order-v1 and its .ply / .stl siblings). With quads
+    (usap:obj-face-record-order-v1 and its .ply / .stl / .off siblings). With quads
     and polygons that means counting records, not the triangles a renderer
     splits them into. A loader that triangulates, reorders or drops faces
     must register through register_asset + register_asset_part with an

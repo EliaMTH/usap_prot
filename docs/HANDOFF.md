@@ -61,7 +61,7 @@ So:
   It takes the counts and bounds from *your* loader — one `(name, face_count,
   bounds)` per geometry — reads the file only to hash it, and writes the rows
   `register_mesh_asset` would, stamped with the SDK's convention
-  (`usap:obj-face-record-order-v1` and its `.ply` / `.stl` siblings): face *i*
+  (`usap:obj-face-record-order-v1` and its `.ply` / `.stl` / `.off` siblings): face *i*
   is the *i*-th face record of the file. Use it only when your loader numbers
   faces exactly that way, counting quads and polygons as records rather than
   as the triangles you draw them with. If it triangulates, reorders or drops

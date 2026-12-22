@@ -7,18 +7,20 @@ derived 2D extent for the GIS layer). ``trimesh.load`` materializes the whole
 mesh to produce them, which for a 10 GB city mesh means 10-20 GB of RAM for
 two numbers per part.
 
-These readers stream instead: a PLY or OFF face count comes straight out of
-the header, and bounds come from one pass over the vertex block. Nothing here
-builds a face array.
+These readers stream instead: a PLY, OFF or VTK face count comes straight out
+of the header, and bounds come from one pass over the vertex block. Nothing
+here builds a face array.
 
-Scope is deliberately narrow — PLY, OBJ and OFF, one part per file. trimesh
-splits a grouped OBJ into one geometry per ``o``/``g`` group, and ``part_path``
-is what annotations bind to, so a file that would decompose differently is
-refused rather than silently registered under a different part identity.
+Scope is deliberately narrow — PLY, OBJ, OFF and legacy VTK, one part per
+file. trimesh splits a grouped OBJ into one geometry per ``o``/``g`` group,
+and ``part_path`` is what annotations bind to, so a file that would decompose
+differently is refused rather than silently registered under a different part
+identity.
 
-OFF is the one format read *only* here, whatever its size: trimesh turns the
+OFF and VTK are read *only* here, whatever their size: trimesh turns the
 quads and polygons of an OFF file into triangles and moves them after the
-file's triangles, so its face i is not the file's i-th face record.
+file's triangles, so its face i is not the file's i-th face record, and it
+has no VTK reader at all.
 """
 
 from __future__ import annotations
@@ -430,6 +432,380 @@ def read_off_part(path: Path) -> StreamedMeshPart:
     return StreamedMeshPart("default", face_count, *bounds)
 
 
+# ---------------------------------------------------------------------------
+# Legacy VTK
+# ---------------------------------------------------------------------------
+
+_VTK_HEADER = re.compile(
+    r"#\s*vtk\s+DataFile\s+Version\s+(\d+)(?:\.\d+)?", re.IGNORECASE
+)
+
+# The cell sections of a polydata other than POLYGONS. VTK numbers a
+# polydata's cells vertices, lines, polygons, strips, so any of them would
+# move every polygon's cell id, and its CELL_DATA row, away from its record
+# index; and a strip is one cell but several triangles.
+_VTK_NON_POLYGON_CELLS = {"VERTICES", "LINES", "TRIANGLE_STRIPS"}
+
+# FIELD array types whose ASCII values are one token each, so an array can be
+# skipped by count. Strings may hold spaces and are not.
+_VTK_NUMERIC_TYPES = {
+    "bit", "char", "signed_char", "unsigned_char", "short", "unsigned_short",
+    "int", "unsigned_int", "long", "unsigned_long", "vtktypeint64",
+    "vtktypeuint64", "vtkidtype", "float", "double",
+}
+
+# Cell values are checked in chunks of this many, so a 10 GB file never lands
+# in memory at once. They are held as strings until converted, ~60 MB a
+# chunk; 4 M values cost ~200 MB more peak memory and no time.
+_VTK_CELL_CHUNK = 1_000_000
+
+
+class _VTKTokens:
+    """
+    The whitespace-separated tokens of a legacy VTK file, read line by line.
+
+    The format is token-based: VTK's own writer puts three points on a line,
+    and nothing forbids a record spanning lines, so values are taken by
+    count, never by line.
+    """
+
+    def __init__(self, handle) -> None:
+        self._handle = handle
+        self._tokens: list[str] = []
+        self._position = 0
+
+    def _fill(self) -> bool:
+        for line in self._handle:
+            tokens = line.split()
+
+            if tokens:
+                self._tokens, self._position = tokens, 0
+                return True
+
+        return False
+
+    def peek(self) -> str | None:
+        if self._position >= len(self._tokens) and not self._fill():
+            return None
+
+        return self._tokens[self._position]
+
+    def next(self) -> str | None:
+        token = self.peek()
+
+        if token is not None:
+            self._position += 1
+
+        return token
+
+    def take(self, count: int) -> list[str]:
+        """The next `count` tokens; fewer only where the file ends."""
+        taken: list[str] = []
+
+        while len(taken) < count:
+            if self._position >= len(self._tokens) and not self._fill():
+                break
+
+            end = self._position + count - len(taken)
+            taken.extend(self._tokens[self._position:end])
+            self._position = min(end, len(self._tokens))
+
+        return taken
+
+    def skip_metadata(self) -> None:
+        """Skip a METADATA block: the lines up to the next blank one."""
+        self._tokens, self._position = [], 0
+
+        for line in self._handle:
+            if not line.strip():
+                return
+
+
+def _vtk_count(token: str | None, what: str, path: Path) -> int:
+    try:
+        count = int(token)
+    except (TypeError, ValueError):
+        count = -1
+
+    if count < 0:
+        raise USAPError(
+            f"Malformed VTK: {what} in {path.name} is not a count ({token!r})."
+        )
+
+    return count
+
+
+def _vtk_points_bounds(
+    tokens: _VTKTokens, point_count: int, path: Path
+) -> tuple[float | None, ...]:
+    def chunks():
+        remaining = point_count
+
+        while remaining > 0:
+            take = min(remaining, _VERTEX_CHUNK)
+            values = tokens.take(3 * take)
+
+            if len(values) < 3 * take:
+                raise ValueError("the file ends inside POINTS")
+
+            remaining -= take
+            yield np.asarray(values, dtype=np.float64).reshape(take, 3)
+
+    try:
+        return _bounds_from_chunks(chunks())
+    except ValueError:
+        raise USAPError(
+            f"Malformed VTK: {path.name} has fewer points than its POINTS "
+            "header declares, or a coordinate that is not a number."
+        ) from None
+
+
+def _check_vtk_polygons(
+    tokens: _VTKTokens, polygon_count: int, size: int, path: Path
+) -> None:
+    """
+    Walk the 'k i1 ... ik' records of a POLYGONS section: there must be
+    exactly polygon_count of them, each of at least one point, filling exactly
+    `size` values. polygon_count is the index space registered, and VTK's own
+    reader trusts it without looking.
+    """
+    records = 0
+    carry = 0  # values of the last record that run on into the next chunk
+    remaining = size
+
+    while remaining > 0:
+        wanted = min(remaining, _VTK_CELL_CHUNK)
+        values = tokens.take(wanted)
+
+        if len(values) < wanted:
+            raise USAPError(
+                f"Malformed VTK: the POLYGONS section of {path.name} ends "
+                f"before the {size} values its header declares."
+            )
+
+        remaining -= wanted
+
+        try:
+            chunk = np.asarray(values, dtype=np.int64)
+        except ValueError:
+            raise USAPError(
+                f"Malformed VTK: a POLYGONS value in {path.name} is not an "
+                "integer."
+            ) from None
+
+        position = carry
+
+        while position < len(chunk):
+            k = int(chunk[position])
+
+            if k < 1:
+                raise USAPError(
+                    f"Malformed VTK: polygon {records} of {path.name} has "
+                    f"{k} points."
+                )
+
+            # A run of records of the same size is checked in one step: the
+            # usual case is a mesh of triangles.
+            stride = k + 1
+            whole = (len(chunk) - position) // stride
+            run = 1
+
+            if whole > 1:
+                heads = chunk[position : position + whole * stride : stride]
+                mismatch = np.flatnonzero(heads != k)
+                run = whole if mismatch.size == 0 else int(mismatch[0])
+
+            records += run
+            position += run * stride
+
+        carry = position - len(chunk)
+
+    if carry or records != polygon_count:
+        raise USAPError(
+            f"Malformed VTK: the POLYGONS section of {path.name} declares "
+            f"{polygon_count} polygons in {size} values, and its records do "
+            "not add up to that."
+        )
+
+
+def _skip_vtk_field(tokens: _VTKTokens, path: Path) -> None:
+    """Skip a FIELD block of numeric arrays, each optionally with METADATA."""
+    tokens.next()  # the field's name
+    array_count = _vtk_count(tokens.next(), "the FIELD array count", path)
+
+    for _ in range(array_count):
+        name = tokens.next()
+
+        if name == "NULL_ARRAY":
+            continue
+
+        components = _vtk_count(tokens.next(), f"FIELD array {name!r}", path)
+        tuples = _vtk_count(tokens.next(), f"FIELD array {name!r}", path)
+        data_type = tokens.next()
+
+        if (data_type or "").lower() not in _VTK_NUMERIC_TYPES:
+            raise USAPError(
+                f"Unsupported VTK: FIELD array {name!r} in {path.name} is of "
+                f"type {data_type!r}; only numeric FIELD data is skipped."
+            )
+
+        if len(tokens.take(components * tuples)) < components * tuples:
+            raise USAPError(
+                f"Malformed VTK: FIELD array {name!r} in {path.name} ends "
+                "early."
+            )
+
+        if (tokens.peek() or "").upper() == "METADATA":
+            tokens.next()
+            tokens.skip_metadata()
+
+
+def read_vtk_part(path: Path) -> StreamedMeshPart:
+    """
+    Read face count and bounds from a legacy ASCII VTK polydata in one
+    streaming pass.
+
+    The face count is the number of POLYGONS records, whatever the number of
+    points of each: face i is the i-th polygon record of the file
+    (usap:vtk-face-record-order-v1). Only polygon cells are accepted: VTK
+    numbers a polydata's cells vertices, lines, polygons, strips, so with any
+    other cell the polygons' cell ids, and their CELL_DATA rows, would start
+    past them. With polygons alone, face i is VTK's cell i and the i-th
+    CELL_DATA row.
+
+    Accepted: versions up to 4.2 (the 'n size' cell layout), ASCII, DATASET
+    POLYDATA, values spread over lines in any way, FIELD and METADATA blocks.
+    The geometry ends at the first POINT_DATA or CELL_DATA, whose count must
+    be the points' or the polygons'. Refused: BINARY, version 5 and later
+    (OFFSETS/CONNECTIVITY cells), every other DATASET, VERTICES, LINES,
+    TRIANGLE_STRIPS, and a section that does not hold what its header
+    declares.
+    """
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        header = handle.readline()
+        version = _VTK_HEADER.match(header.strip())
+
+        if version is None:
+            hint = (
+                " XML VTK (.vtp, .vtu) is not read; write a legacy .vtk."
+                if header.lstrip().startswith("<")
+                else ""
+            )
+            raise USAPError(
+                f"Not a legacy VTK file (missing '# vtk DataFile Version' "
+                f"header): {path.name}.{hint}"
+            )
+
+        handle.readline()  # the title: free text, never parsed
+        tokens = _VTKTokens(handle)
+        file_type = (tokens.next() or "").upper()
+
+        if file_type == "BINARY":
+            raise USAPError(
+                f"Binary VTK is not supported: {path.name}. Write it as ASCII."
+            )
+
+        if file_type != "ASCII":
+            raise USAPError(
+                f"Malformed VTK: {path.name} is neither ASCII nor BINARY."
+            )
+
+        if int(version.group(1)) >= 5:
+            raise USAPError(
+                f"Unsupported VTK version in {path.name}: version 5 and later "
+                "write cells as OFFSETS/CONNECTIVITY arrays, which are not "
+                "read. Write it in the legacy 4.2 format or earlier."
+            )
+
+        if (tokens.next() or "").upper() != "DATASET":
+            raise USAPError(f"Malformed VTK: {path.name} has no DATASET line.")
+
+        dataset = tokens.next()
+
+        if (dataset or "").upper() != "POLYDATA":
+            raise USAPError(
+                f"Unsupported VTK dataset {dataset!r} in {path.name}: only "
+                "POLYDATA is read."
+            )
+
+        point_count: int | None = None
+        polygon_count: int | None = None
+        bounds: tuple[float | None, ...] = (None,) * 6
+
+        while True:
+            token = tokens.next()
+
+            if token is None:
+                break
+
+            keyword = token.upper()
+
+            if keyword == "POINTS":
+                if point_count is not None:
+                    raise USAPError(
+                        f"Malformed VTK: {path.name} has two POINTS sections."
+                    )
+
+                point_count = _vtk_count(tokens.next(), "the POINTS count", path)
+                tokens.next()  # the data type: in ASCII every type reads alike
+                bounds = _vtk_points_bounds(tokens, point_count, path)
+
+            elif keyword == "POLYGONS":
+                if polygon_count is not None:
+                    raise USAPError(
+                        f"Malformed VTK: {path.name} has two POLYGONS sections."
+                    )
+
+                polygon_count = _vtk_count(
+                    tokens.next(), "the POLYGONS count", path
+                )
+                size = _vtk_count(tokens.next(), "the POLYGONS size", path)
+                _check_vtk_polygons(tokens, polygon_count, size, path)
+
+            elif keyword in _VTK_NON_POLYGON_CELLS:
+                raise USAPError(
+                    f"Unsupported VTK: {path.name} has a {keyword} section. "
+                    "Only polydata made of POLYGONS alone are read: VTK "
+                    "numbers a polydata's cells vertices, lines, polygons, "
+                    "strips, so other cells would move each polygon's cell id "
+                    "and CELL_DATA row away from its record index, and a strip "
+                    "is one cell but several triangles."
+                )
+
+            elif keyword == "METADATA":
+                tokens.skip_metadata()
+
+            elif keyword == "FIELD":
+                _skip_vtk_field(tokens, path)
+
+            elif keyword in ("POINT_DATA", "CELL_DATA"):
+                count = _vtk_count(tokens.next(), f"the {keyword} count", path)
+
+                if keyword == "POINT_DATA":
+                    expected, what = point_count or 0, "points"
+                else:
+                    expected, what = polygon_count or 0, "polygons"
+
+                if count != expected:
+                    raise USAPError(
+                        f"Malformed VTK: {keyword} in {path.name} has {count} "
+                        f"values for {expected} {what}."
+                    )
+
+                break
+
+            else:
+                raise USAPError(
+                    f"Malformed VTK: unexpected {token!r} in the geometry of "
+                    f"{path.name}."
+                )
+
+    if point_count is None:
+        raise USAPError(f"Malformed VTK: {path.name} has no POINTS section.")
+
+    return StreamedMeshPart("default", polygon_count or 0, *bounds)
+
+
 def read_streamed_parts(path: Path) -> list[StreamedMeshPart]:
     """
     Stream the registration facts out of a mesh file, or raise if its format
@@ -446,7 +822,10 @@ def read_streamed_parts(path: Path) -> list[StreamedMeshPart]:
     if suffix == ".off":
         return [read_off_part(path)]
 
+    if suffix == ".vtk":
+        return [read_vtk_part(path)]
+
     raise USAPError(
-        f"No streaming reader for {suffix!r} meshes (only .ply, .obj and "
-        ".off). Pass stream=False to load the file in full."
+        f"No streaming reader for {suffix!r} meshes (only .ply, .obj, .off "
+        "and .vtk). Pass stream=False to load the file in full."
     )

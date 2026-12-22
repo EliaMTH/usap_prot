@@ -20,6 +20,7 @@ from conftest import (
     assert_package_valid,
     make_pkg,
     seed_citygml_concepts,
+    tiny_mesh,
     write_tiny_las as _write_tiny_las,
     write_tiny_mesh as _write_tiny_mesh,
 )
@@ -154,6 +155,7 @@ def test_gltf_mesh_registration_is_refused(tmp_path: Path) -> None:
         ("tiny.obj", "usap:obj-face-record-order-v1"),
         ("tiny.stl", "usap:stl-face-record-order-v1"),
         ("tiny.off", "usap:off-face-record-order-v1"),
+        ("tiny.vtk", "usap:vtk-face-record-order-v1"),
     ],
 )
 def test_mesh_registration_records_the_indexing_profile(
@@ -236,7 +238,13 @@ def test_reregistering_a_part_under_a_different_profile_raises(
 
 def _facts_from_the_file(path: Path) -> list[tuple[str, int, tuple[float, ...]]]:
     """What the caller's loader would supply: one entry per geometry."""
-    mesh = trimesh.load(str(path), process=False)
+    # trimesh reads no VTK: the caller's loader holds the mesh the file was
+    # written from.
+    mesh = (
+        tiny_mesh()
+        if path.suffix == ".vtk"
+        else trimesh.load(str(path), process=False)
+    )
 
     # register_mesh_asset names the single geometry of a plain mesh "default".
     return [("default", len(mesh.faces), tuple(mesh.bounds.ravel()))]
@@ -266,7 +274,9 @@ def _rows(pkg: USAPPackage) -> dict[str, list[dict]]:
     }
 
 
-@pytest.mark.parametrize("filename", ["tiny.ply", "tiny.obj", "tiny.off"])
+@pytest.mark.parametrize(
+    "filename", ["tiny.ply", "tiny.obj", "tiny.off", "tiny.vtk"]
+)
 def test_known_geometries_write_the_rows_register_mesh_asset_writes(
     tmp_path: Path, filename: str
 ) -> None:

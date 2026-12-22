@@ -332,7 +332,7 @@ rewrite.
   transforms and instancing that this adapter cannot see, so registering one
   would record wrong bounds and part identity rather than none; `.glb`/`.gltf`
   must be refused, leaving nothing half-registered.
-- `test_mesh_registration_records_the_indexing_profile[ply|obj|stl|off]` /
+- `test_mesh_registration_records_the_indexing_profile[ply|obj|stl|off|vtk]` /
   `test_las_registration_records_the_indexing_profile` — a content hash proves
   the source bytes, not how a reader turns them into element 0, 1, 2. Each
   adapter must record the convention it used.
@@ -340,7 +340,7 @@ rewrite.
   part under two conventions would repoint every membership without changing
   a single stored index, so it is refused like any other conflicting
   re-registration.
-- `test_known_geometries_write_the_rows_register_mesh_asset_writes[ply|obj|off]` —
+- `test_known_geometries_write_the_rows_register_mesh_asset_writes[ply|obj|off|vtk]` —
   `register_mesh_asset_with_geometries`, given the facts `register_mesh_asset`
   reads, writes the same asset, parts and extent, metadata included, except
   for `facts_source` (`"caller"`) and `streamed` (null). Re-registering with
@@ -915,6 +915,39 @@ selection over a 10 GB point cloud is hundreds of millions of them).
   declared, a short face record, a non-numeric coordinate: `USAPError`,
   nothing registered. A file whose index space is not the declared one cannot
   be annotated against.
+- `test_vtk_face_index_is_the_polygon_record` — face *i* of a VTK polydata is
+  its *i*-th `POLYGONS` record, a quad or a polygon counting as one: a quad, a
+  triangle and a pentagon register as 3 faces. Pins the profile
+  `usap:vtk-face-record-order-v1`, the media type `application/octet-stream`
+  with `"format": "vtk"`, and that the reader read the file.
+- `test_vtk_is_never_loaded_through_trimesh` — trimesh has no VTK reader, so
+  `stream=False` is refused, not ignored, and nothing is registered.
+- `test_vtk_of_triangles_matches_what_trimesh_reads_of_the_same_mesh[one-point-per-line|vtk-writer-layout]`
+  — trimesh reads no VTK, so the second opinion is the same triangles written
+  as PLY: the reader's face count and bounds must be trimesh's, in cinolib's
+  layout and in VTK's own (three points a line).
+- `test_vtk_forms_are_read_alike[...]` — the forms the format allows (values
+  spread over lines in any way, keywords in any case, a title made of
+  keywords, `FIELD` and `METADATA` blocks, attribute data after the geometry,
+  sections in any order) give the same face count and bounds.
+- `test_vtk_polygon_records_are_walked_across_chunks` — the `POLYGONS` walk
+  checks runs of same-sized records in one step and carries a record that
+  straddles two chunks into the next; with chunks of 1 to 64 values the count
+  must not move, and a header one polygon short must still be caught.
+- `test_malformed_or_unsupported_vtk_is_refused[...]` — `BINARY`, version 5
+  (`OFFSETS`/`CONNECTIVITY`), `UNSTRUCTURED_GRID`, XML, a non-VTK file, no
+  `DATASET`; `VERTICES`, `LINES`, `TRIANGLE_STRIPS`; fewer points than
+  declared, a non-numeric coordinate; `POLYGONS` records that do not add up to
+  the header's count or size, an empty polygon, a non-integer index, two
+  `POLYGONS` sections; a `CELL_DATA` or `POINT_DATA` count that is not the
+  polygons' or the points'; no `POINTS`; an unknown section; a string `FIELD`
+  array: `USAPError`, nothing registered.
+
+`tests/test_realdata.py` adds
+`test_n1_vtk_two_independent_readers_agree_on_the_face_count`: with
+`--realdata-dir` holding `city_mesh.vtk`, the face count registered must be the
+polygon records a second, line-based reader counts and the file's `CELL_DATA`
+rows, with the same bounds.
 
 ## GIS interoperability — `test_gpkg_interop.py`
 

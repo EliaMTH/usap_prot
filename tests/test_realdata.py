@@ -205,6 +205,83 @@ def test_n1_both_registration_paths_record_the_same_indexing_profile(
     assert "indexing_profile" in str(excinfo.value)
 
 
+def _read_vtk_independently(
+    path: Path,
+) -> tuple[int, tuple[float, ...], int | None]:
+    """
+    A second opinion on a legacy ASCII VTK polydata, deliberately not
+    mesh_stream: line by line, for the layout cinolib writes (one point and
+    one polygon per line), not the format in general.
+
+    Returns the number of polygon records, the bounds over every point (the
+    convention of the streaming readers) and the CELL_DATA count, None
+    without one.
+    """
+    with path.open(encoding="utf-8") as handle:
+        lines = [line.split() for line in handle]
+
+    section = {
+        tokens[0]: index
+        for index, tokens in enumerate(lines)
+        if tokens and tokens[0].isupper()
+    }
+
+    start = section["POINTS"]
+    point_count = int(lines[start][1])
+    points = [
+        [float(value) for value in tokens]
+        for tokens in lines[start + 1 : start + 1 + point_count]
+    ]
+
+    start = section["POLYGONS"]
+    polygons = 0
+
+    for tokens in lines[start + 1 :]:
+        if not tokens or not tokens[0].isdigit():
+            break
+
+        assert int(tokens[0]) == len(tokens) - 1
+        polygons += 1
+
+    cell_data = (
+        int(lines[section["CELL_DATA"]][1]) if "CELL_DATA" in section else None
+    )
+    axes = list(zip(*points))
+    bounds = tuple(min(axis) for axis in axes) + tuple(max(axis) for axis in axes)
+
+    return polygons, bounds, cell_data
+
+
+def test_n1_vtk_two_independent_readers_agree_on_the_face_count(
+    pkg: USAPPackage, real_vtk_mesh_path: Path
+) -> None:
+    """
+    G9 for the VTK reader, which has no trimesh to disagree with: the count
+    registered must be the polygon records a second, line-based reader
+    counts, and the file's CELL_DATA rows -- face i is the i-th polygon and
+    the i-th CELL_DATA row, the numbering a per-face value in the file is
+    written against.
+    """
+    result = register_mesh_asset(
+        pkg, real_vtk_mesh_path, representation_name="real", compute_hash=False
+    )
+    stored = next(
+        p
+        for p in pkg.list_asset_parts()
+        if p["asset_part_id"] == result.primary_asset_part_id
+    )
+
+    polygons, bounds, cell_data = _read_vtk_independently(real_vtk_mesh_path)
+
+    assert stored["element_count"] == polygons
+    assert cell_data in (None, polygons)
+    assert stored["indexing_profile"] == "usap:vtk-face-record-order-v1"
+    assert (
+        stored["minx"], stored["miny"], stored["minz"],
+        stored["maxx"], stored["maxy"], stored["maxz"],
+    ) == pytest.approx(bounds, abs=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # N2 -- the real vocabulary, the startup path an application takes
 # ---------------------------------------------------------------------------

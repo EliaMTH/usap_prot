@@ -154,12 +154,8 @@ def write_tiny_las(path: Path, point_count: int = 10) -> None:
     las.write(path)
 
 
-def write_tiny_mesh(path: Path) -> None:
-    """
-    Write a minimal 2-triangle quad mesh for tests.
-
-    The export format is inferred from the file suffix (e.g. .ply, .obj).
-    """
+def tiny_mesh() -> trimesh.Trimesh:
+    """The minimal 2-triangle quad mesh write_tiny_mesh writes."""
     vertices = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -176,8 +172,56 @@ def write_tiny_mesh(path: Path) -> None:
         ]
     )
 
-    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-    mesh.export(path)
+    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+
+
+def write_vtk_polydata(
+    path: Path, vertices, faces, *, points_per_line: int = 1
+) -> None:
+    """
+    Write a legacy ASCII VTK polydata (version 3.0) made of polygons alone.
+
+    trimesh writes no VTK. points_per_line=1 is cinolib's layout (one point
+    per line); VTK's own writer puts three on a line.
+    """
+    coordinates = [repr(float(value)) for point in vertices for value in point]
+    step = 3 * points_per_line
+    point_lines = [
+        " ".join(coordinates[start : start + step])
+        for start in range(0, len(coordinates), step)
+    ]
+    polygon_lines = [
+        " ".join(str(int(index)) for index in [len(face), *face]) for face in faces
+    ]
+    size = sum(len(face) + 1 for face in faces)
+
+    path.write_text(
+        "# vtk DataFile Version 3.0\n"
+        "usap test mesh\n"
+        "ASCII\n"
+        "DATASET POLYDATA\n"
+        f"POINTS {len(vertices)} double\n"
+        + "\n".join(point_lines)
+        + f"\nPOLYGONS {len(faces)} {size}\n"
+        + "\n".join(polygon_lines)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def write_tiny_mesh(path: Path) -> None:
+    """
+    Write a minimal 2-triangle quad mesh for tests.
+
+    The export format is inferred from the file suffix (e.g. .ply, .obj);
+    .vtk, which trimesh does not write, is written by write_vtk_polydata.
+    """
+    mesh = tiny_mesh()
+
+    if path.suffix.lower() == ".vtk":
+        write_vtk_polydata(path, mesh.vertices, mesh.faces)
+    else:
+        mesh.export(path)
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +280,11 @@ def _one(realdata_dir: Path, *candidates: str) -> Path:
 @pytest.fixture(scope="session")
 def real_mesh_path(realdata_dir: Path) -> Path:
     return _one(realdata_dir, "catania.obj")
+
+
+@pytest.fixture(scope="session")
+def real_vtk_mesh_path(realdata_dir: Path) -> Path:
+    return _one(realdata_dir, "city_mesh.vtk")
 
 
 @pytest.fixture(scope="session")

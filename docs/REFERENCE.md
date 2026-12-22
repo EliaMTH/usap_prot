@@ -5,7 +5,7 @@ USAP is a prototype Python package and SQLite/GeoPackage-style data model for st
 The current prototype bundles adapters for:
 
 - **LAS/LAZ point clouds** using stable point indices.
-- **Mesh files** (`.obj`/`.ply`/`.stl`/`.off`) using stable face indices.
+- **Mesh files** (`.obj`/`.ply`/`.stl`/`.off`/`.vtk`) using stable face indices.
 - **CityGML semantic objects** using imported `gml:id` / object identifiers.
 
 However, any asset with stable integer-indexed elements of one of the four kinds — point, face, vertex, or feature (`feature` is declared but not yet exercised) — can be declared directly via `register_asset` + `register_asset_part`, without an adapter.
@@ -147,7 +147,7 @@ is for.
 
 ### 3D Asset
 
-An external file registered in USAP, like a LAS/LAZ point cloud or an OBJ/PLY/STL/OFF mesh. USAP stores the path, kind, media type, optional content hash, and metadata.
+An external file registered in USAP, like a LAS/LAZ point cloud or an OBJ/PLY/STL/OFF/VTK mesh. USAP stores the path, kind, media type, optional content hash, and metadata.
 
 The content hash is stored canonically as `algorithm:digest` — e.g.
 `sha256:a48f...`. The algorithm is part of the stored value because
@@ -1648,7 +1648,7 @@ what the file said.
 
 ## Mesh support
 
-The mesh adapter reads **`.obj`, `.ply`, `.stl` and `.off`** and is not limited to
+The mesh adapter reads **`.obj`, `.ply`, `.stl`, `.off` and `.vtk`** and is not limited to
 LoD1/LoD2: building meshes, city triangulations, TIN terrain, photogrammetry
 or simulation meshes all register the same way. Two conditions:
 
@@ -1675,6 +1675,24 @@ file raises. A file with fewer vertices or faces than its header declares is
 refused, and so are binary OFF, `4OFF` and `nOFF`. OFF has no registered media
 type: the asset records `application/octet-stream`, and `"format": "off"` in
 its metadata.
+
+**VTK** (legacy ASCII, `DATASET POLYDATA`, versions up to 4.2) is read only by
+USAP's own reader too — trimesh has no VTK reader — and registered with
+`usap:vtk-face-record-order-v1`: face *i* is the *i*-th record of the
+`POLYGONS` section, a quad or a polygon counting as one. Only polydata made of
+polygons alone are read. VTK numbers a polydata's cells vertices, lines,
+polygons, strips, so a `VERTICES` or `LINES` section would move every
+polygon's cell id, and its `CELL_DATA` row, away from its record index, and a
+triangle strip is one cell but several triangles; files with any of the three
+are refused. With polygons alone, face *i* is VTK's cell *i* and the *i*-th
+`CELL_DATA` row, so a per-face value the file carries is written against the
+registered index space. The reader checks that the `POLYGONS` records add up
+to the count and size their header declares, and that a `CELL_DATA` or
+`POINT_DATA` count matches the polygons or the points. Refused as well:
+`BINARY`, version 5 and later (cells written as `OFFSETS`/`CONNECTIVITY`
+arrays), every other dataset (`UNSTRUCTURED_GRID`, …) and XML VTK
+(`.vtp`, `.vtu`). Like OFF it records `application/octet-stream`, with
+`"format": "vtk"`.
 
 **Warning — OBJ and PLY with quads or polygons.** The face-record convention
 (`usap:obj-face-record-order-v1`, `usap:ply-face-record-order-v1`) holds on the
@@ -1711,9 +1729,9 @@ face counts and bounds:
 | `stream=False` (trimesh load) | 2.40 s | 758 MB |
 | `stream=True` | 0.68 s | 121 MB |
 
-Streaming readers exist for **`.ply`** (ASCII and binary), **`.obj`** and
-**`.off`** (ASCII; for OFF the only reader, see above) only, and treat one file
-as one part. Two cases raise instead of guessing:
+Streaming readers exist for **`.ply`** (ASCII and binary), **`.obj`**,
+**`.off`** and **`.vtk`** (ASCII; for OFF and VTK the only reader, see above)
+only, and treat one file as one part. Two cases raise instead of guessing:
 
 - an OBJ carrying several `o`/`g` groups — a normal load would split it into
   one part per group, and annotations bind to part names, so the same file

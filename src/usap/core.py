@@ -50,14 +50,18 @@ Conventions used throughout this file:
   * Nested transactions. ``transaction()`` is re-entrant: the outermost ``with``
     block commits/rolls back, inner ones are no-ops. This lets each public
     method be safe when called alone yet cheap when batched.
-  * Every write appends a row to ``usap_edit_log`` via ``log_edit``.
+  * Every write calls ``log_edit``. Called alone, a method appends its row to
+    ``usap_edit_log``; inside a command (a build, an import, a batch — see
+    ``logged_command``) the command's one summary row stands for all of them,
+    unless ``pkg.detailed_log`` asks for both.
   * Element kinds arrive as friendly strings ("point"/"face") and are coerced to
     integer constants by ``normalize_element_kind``.
 
 Method map (matches the ``# ---`` section banners below):
 
     Opening / creating ......... create, open, close, context manager
-    Small internal helpers ..... get_default_block_size, log_edit
+    Small internal helpers ..... get_default_block_size, log_edit,
+                                  logged_command
     Assets ..................... register_asset, register_asset_part,
                                   update_asset, list_assets, list_asset_parts
     Assessments ................ create/get/list/update/delete_assessment,
@@ -92,7 +96,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -124,6 +128,7 @@ from .constants import (
     RELATIONSHIP_CATEGORY_SOURCE_KEY,
     RELATIONSHIP_DIRECTIONS,
     SUPPORTED_PROFILE_VERSIONS,
+    USAP_VERSION,
     VALUE_BLOCK_ENCODING,
     VALUE_CHUNK_SIZE,
     VALUE_DTYPES,
@@ -640,6 +645,18 @@ class USAPPackage:
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self._transaction_depth = 0
 
+        # Whether a command (logged_command) records each of its writes in
+        # usap_edit_log as well as its own summary row. Off: a build of a few
+        # thousand objects otherwise writes a few thousand rows that say
+        # nothing the config and the batch files do not. A method called on
+        # its own records its row either way.
+        self.detailed_log = False
+
+        # Set only while a command runs: how many writes of each operation it
+        # has made, which its summary row reports. None outside a command.
+        self._command_operations: Counter[str] | None = None
+        self._command_detailed_log = False
+
         # (local_name, code_space or '') -> relationship_type_id. An import
         # resolves the same handful of types once per edge, and the lookup is
         # otherwise a query each time. Cleared on rollback (see transaction).
@@ -707,6 +724,7 @@ class USAPPackage:
         package_iri: str | None = None,
         *,
         default_relationship_types: bool = True,
+        detailed_log: bool = False,
     ) -> "USAPPackage":
         """
         Create a new package.
@@ -723,6 +741,10 @@ class USAPPackage:
         classified without anyone asserting it. They are defaults: any explicit
         declaration replaces one. False creates the package as 0.6.0 did, with
         an empty link vocabulary.
+
+        detailed_log sets pkg.detailed_log: whether the commands run on this
+        package record each write in usap_edit_log, or only their summary row
+        (see logged_command).
         """
         db_path = Path(db_path)
         schema_path = Path(schema_path)
@@ -737,6 +759,7 @@ class USAPPackage:
             raise USAPError(f"Schema file not found: {schema_path}")
 
         pkg = cls(db_path)
+        pkg.detailed_log = detailed_log
 
         # If initialization fails partway, do not leave an open connection
         # and a half-initialized file behind (the file is always ours here:
@@ -803,7 +826,12 @@ class USAPPackage:
         return pkg
     
     @classmethod
-    def open(cls, db_path: str | Path) -> "USAPPackage":
+    def open(
+        cls,
+        db_path: str | Path,
+        *,
+        detailed_log: bool = False,
+    ) -> "USAPPackage":
         """
         Open an existing package.
 
@@ -811,6 +839,8 @@ class USAPPackage:
         without the check, any SQLite file opens here and fails much later
         with 'no such table: usap_asset' from whatever API call happens to
         run first.
+
+        detailed_log sets pkg.detailed_log, as for create().
         """
         db_path = Path(db_path)
 
@@ -818,6 +848,7 @@ class USAPPackage:
             raise USAPError(f"Database does not exist: {db_path}")
 
         pkg = cls(db_path)
+        pkg.detailed_log = detailed_log
 
         try:
             pkg._check_profile_compatibility()
@@ -915,6 +946,94 @@ class USAPPackage:
         return package_iri
 
     def log_edit(
+        self,
+        operation: str,
+        target_table: str | None = None,
+        target_id: int | None = None,
+        details_json: str | None = None,
+    ) -> None:
+        """
+        Record one write in usap_edit_log.
+
+        Inside a command (logged_command) the write is only counted, for the
+        command's summary row, unless pkg.detailed_log was on when the
+        command began.
+        """
+        if self._command_operations is not None:
+            self._command_operations[operation] += 1
+
+            if not self._command_detailed_log:
+                return
+
+        self._insert_edit_log(operation, target_table, target_id, details_json)
+
+    @contextmanager
+    def logged_command(self, operation: str) -> Iterator[dict[str, Any]]:
+        """
+        Run a command as one transaction recorded by one usap_edit_log row.
+
+        A command -- a build, a CityGML import, an annotation batch, a
+        vocabulary load, an asset registration -- makes tens to thousands of
+        writes, and log_edit would record each one. Inside this block it only
+        counts them. On a clean exit one row is written, under `operation`,
+        whose details_json is:
+
+            usap_version   the SDK that ran the command
+            detailed_log   whether each write was recorded as well
+            ...            whatever the block put in the dict it was given
+            operations     how many writes of each operation the command made
+
+        With pkg.detailed_log on (read when the command begins), each write
+        is recorded as well, ahead of the command's row.
+
+        A command that made no write log_edit would record writes no row.
+        Seeding is idempotent and meant to run on every open
+        (load_vocabulary_folder), so an unchanged re-run must not grow the
+        log: it writes nothing, exactly as it did when every write had a row.
+
+        Nested inside another command -- a build applying a batch file -- it
+        changes nothing and writes no row: the outermost command's row stands
+        for everything it ran, and the dict this one yields is discarded.
+
+        The row is written inside the command's transaction, so it commits
+        with the writes it describes or rolls back with them.
+
+            with pkg.logged_command("my_import") as details:
+                ...
+                details["source"] = path.name
+        """
+        if self._command_operations is not None:
+            yield {}
+            return
+
+        details: dict[str, Any] = {}
+        operations: Counter[str] = Counter()
+        detailed_log = bool(self.detailed_log)
+
+        self._command_operations = operations
+        self._command_detailed_log = detailed_log
+
+        try:
+            with self.transaction():
+                yield details
+
+                if operations:
+                    self._insert_edit_log(
+                        operation,
+                        details_json=json.dumps(
+                            {
+                                "usap_version": USAP_VERSION,
+                                "detailed_log": detailed_log,
+                                **details,
+                                "operations": dict(operations),
+                            }
+                        ),
+                    )
+        finally:
+            self._command_operations = None
+            self._command_detailed_log = False
+
+    def _insert_edit_log(
         self,
         operation: str,
         target_table: str | None = None,

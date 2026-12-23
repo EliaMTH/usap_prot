@@ -48,6 +48,8 @@ def create_synthetic_package(
     schema_path: str | Path = DEFAULT_SCHEMA_PATH,
     config: SyntheticConfig | None = None,
     overwrite: bool = True,
+    *,
+    detailed_log: bool = False,
 ) -> SyntheticResult:
     """
     Create a synthetic USAP package.
@@ -60,6 +62,10 @@ def create_synthetic_package(
           building_i_ground
 
     Each surface receives one annotation and a deterministic range of face IDs.
+
+    Recorded in usap_edit_log as one row, create_synthetic_package;
+    detailed_log=True records each write as well (see
+    USAPPackage.logged_command).
     """
 
     if config is None:
@@ -87,12 +93,19 @@ def create_synthetic_package(
 
     db_path = Path(db_path)
 
+    # Link categories registered below, inside the command, rather than by
+    # create(), which would record them in a row of their own: as in
+    # build_project_package, the creation is the package's one edit-log row.
     with USAPPackage.create(
         db_path,
         schema_path=schema_path,
         overwrite=overwrite,
+        default_relationship_types=False,
+        detailed_log=detailed_log,
     ) as pkg:
-        with pkg.transaction():
+        with pkg.logged_command("create_synthetic_package") as log_details:
+            pkg.register_default_relationship_types()
+
             # ------------------------------------------------------------
             # 1. One fake external mesh asset
             # ------------------------------------------------------------
@@ -266,6 +279,13 @@ def create_synthetic_package(
             if not report.is_ok:
                 joined = "\n".join(issue.format() for issue in report.issues)
                 raise RuntimeError(f"Synthetic package failed validation:\n{joined}")
+
+            log_details.update(
+                package_iri=pkg.get_package_iri(),
+                building_count=config.building_count,
+                annotation_count=annotation_count,
+                total_face_count=total_face_count,
+            )
 
     return SyntheticResult(
         db_path=db_path,

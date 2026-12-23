@@ -807,6 +807,44 @@ here to check.
   key would leave the file asserting behaviour the build does not perform, so
   it raises.
 
+## The edit log — `test_edit_log_commands.py`
+
+A command (a build, an import, a batch, a vocabulary load, an asset
+registration) records one `usap_edit_log` row for everything it did; a method
+called on its own still records its own. See REFERENCE.md → *The edit log*.
+
+- `test_a_build_is_one_edit_log_row` — the point of the change: a build used
+  to write a row per object, edge, annotation and membership, thousands for a
+  real city. A fresh build is exactly one row, the `create()` link defaults
+  included, carrying the SDK and profile versions, the package IRI, the config
+  file's name, the validation level, the package totals and the per-operation
+  write counts.
+- `test_detailed_log_records_each_write_as_well` — off by default, not gone:
+  with `detailed_log=True` every write has its row, the build's row comes last,
+  and its counts add up to the rows before it.
+- `test_an_update_adds_one_row` — `update=True` is a command too: one more row,
+  `update_project_package`, whose totals describe the package it left.
+- `test_a_failed_update_adds_no_row` — the row is written in the build's
+  transaction and rolls back with it.
+- `test_a_synthetic_package_is_one_row` — the synthetic generator is a creation
+  like the build, and records itself the same way.
+- `test_a_command_alone_is_one_row_and_a_method_alone_still_its_own` — only
+  commands are summarised, and a command must not leave the counting on for
+  the method called after it.
+- `test_a_nested_command_writes_no_row_of_its_own` — `apply_annotation_batch_file`
+  wraps `apply_annotation_batch` to name the file: one row, not two.
+- `test_an_unchanged_rerun_writes_no_row` — seeding is meant to run on every
+  open; a re-run that changes nothing wrote no row when every write had one,
+  and must not start writing one per open.
+- `test_a_failed_command_leaves_no_row_and_no_counting` — a command that raises
+  leaves neither its writes nor its row, and the next method alone records
+  normally.
+- `test_detailed_log_is_a_package_setting` — `open(..., detailed_log=True)`
+  applies to every command then run on the package.
+- `test_usap_version_matches_pyproject` — every command row records
+  `USAP_VERSION`; it must not drift from `pyproject.toml`'s version, the one
+  bumped on release.
+
 ## Membership encoding — `test_encoding.py`
 
 Element indices are the one place USAP handles data at asset scale (a

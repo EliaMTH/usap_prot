@@ -27,13 +27,15 @@ Conventions throughout:
 
 | Call | Does |
 |---|---|
-| `USAPPackage.create(db_path, overwrite=False, package_iri=None, *, default_relationship_types=True)` | create a new package; mints a `urn:uuid:` identity unless you supply one, and registers the CityGML 3.0 link categories unless told not to |
-| `USAPPackage.open(db_path)` | open an existing one; refuses a profile this build does not understand |
+| `USAPPackage.create(db_path, overwrite=False, package_iri=None, *, default_relationship_types=True, detailed_log=False)` | create a new package; mints a `urn:uuid:` identity unless you supply one, and registers the CityGML 3.0 link categories unless told not to |
+| `USAPPackage.open(db_path, *, detailed_log=False)` | open an existing one; refuses a profile this build does not understand |
 | `pkg.close()` / `with USAPPackage.open(...) as pkg:` | close the connection |
 | `pkg.transaction()` | context manager; re-entrant, so grouped edits commit or roll back together |
 | `pkg.get_package_iri()` | the package's stable identity |
 | `pkg.get_default_block_size()` | the membership block size this package was written with |
-| `pkg.log_edit(operation, ...)` | append a row to the edit log (the SDK does this for you on every write) |
+| `pkg.log_edit(operation, ...)` | append a row to the edit log (the SDK does this for you on every write); inside a command, only counted for the command's row |
+| `pkg.logged_command(operation)` | context manager: one transaction, recorded as **one** edit-log row whose `details_json` is the dict it yields plus `usap_version`, `detailed_log` and per-operation write counts. Nested commands write no row; a command that wrote nothing writes none. Every bulk call below is one |
+| `pkg.detailed_log` | `False` by default: commands record only their own row. `True` (or `detailed_log=True` on `create`/`open`) records each write as well. See REFERENCE.md → *The edit log* |
 
 ## Assets — the geometry side
 
@@ -168,11 +170,11 @@ the `usap_annotations_view` without being asked for — `0` means unordered.
 
 | Call | Does |
 |---|---|
-| `build_project_package_from_file(config_path, overwrite=True, update=False)` | build a whole package from one JSON config (assets + vocabularies + batches). Concept sources are never implicit and unrecognised keys raise |
-| `build_project_package(config, base_dir=".", update=False)` | the same, from a config already in memory |
+| `build_project_package_from_file(config_path, overwrite=True, update=False, detailed_log=False)` | build a whole package from one JSON config (assets + vocabularies + batches). Concept sources are never implicit and unrecognised keys raise. One edit-log row, `build_project_package` (`update_project_package`) |
+| `build_project_package(config, base_dir=".", update=False, detailed_log=False, config_path=None)` | the same, from a config already in memory; `config_path` names the file in the edit-log row |
 | `apply_annotation_batch_file(pkg, path, replace_existing=False)` | apply a JSON annotation batch to an existing package |
 | `apply_annotation_batch(pkg, data, replace_existing=False)` | the same, from a dict |
-| `create_synthetic_package(db_path, config=...)` | generate a synthetic package for benchmarks and demos |
+| `create_synthetic_package(db_path, config=..., *, detailed_log=False)` | generate a synthetic package for benchmarks and demos |
 
 ## Validation and GeoPackage
 
@@ -265,6 +267,7 @@ will actually hold:
 `DEFAULT_BLOCK_SIZE`, `DEFAULT_ENCODING`, `DEFAULT_GRAPH_NAME`,
 `DEFAULT_SCHEMA_PATH`, `VALIDATION_LEVELS`,
 `GPKG_APPLICATION_ID`, `GPKG_USER_VERSION`, `USAP_EXTENSION_NAME`.
-In `usap.constants`: `CITYGML_3_0_RELATIONSHIP_CATEGORIES` — the 35
+In `usap.constants`: `USAP_VERSION` — the SDK version, recorded in every
+command's edit-log row; `CITYGML_3_0_RELATIONSHIP_CATEGORIES` — the 35
 `(local_name, code_space, category)` defaults — and the CityGML 3.0 module
 namespaces (`CITYGML_3_0_CORE_NS`, `CITYGML_3_0_BUILDING_NS`, …).

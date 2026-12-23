@@ -417,6 +417,9 @@ def import_citygml_semantics(
     carry the namespace the document actually used, so a 2.0 document and a
     3.0 one stay distinguishable.
 
+    Recorded in usap_edit_log as one row, import_citygml_semantics; with
+    pkg.detailed_log on, each object and edge is recorded as well.
+
     Not implemented here:
         - CityGML geometry import
         - full schema validation
@@ -472,7 +475,9 @@ def import_citygml_semantics(
 
     import_warnings: list[str] = []
 
-    with pkg.transaction():
+    # One transaction, recorded as one edit-log row: a row per object and per
+    # edge is what this replaces (see USAPPackage.logged_command).
+    with pkg.logged_command("import_citygml_semantics") as log_details:
         source_asset_id = pkg.register_asset(
             uri=uri if uri is not None else str(path),
             asset_kind="citygml",
@@ -517,6 +522,16 @@ def import_citygml_semantics(
             index=index,
             source_asset_id=source_asset_id,
             graph_name=graph_name,
+        )
+
+        log_details.update(
+            citygml=path.name,
+            citygml_version=version_hint,
+            asset_id=source_asset_id,
+            graph_name=graph_name,
+            city_objects=len(imported_objects),
+            relationships=len(imported_relationships),
+            unresolved_targets=len(unresolved),
         )
 
     if unresolved:

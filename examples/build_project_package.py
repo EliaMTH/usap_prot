@@ -29,12 +29,22 @@ def main() -> None:
         ),
     )
 
+    parser.add_argument(
+        "--detailed-log",
+        action="store_true",
+        help=(
+            "Record every write in the package's edit log (usap_edit_log), "
+            "not only one summary row for the whole build."
+        ),
+    )
+
     args = parser.parse_args()
 
     result = build_project_package_from_file(
         args.config_json,
         overwrite=not args.no_overwrite,
         update=args.update,
+        detailed_log=args.detailed_log,
     )
 
     print("Built USAP project package")

@@ -79,13 +79,36 @@ def apply_annotation_batch_file(
 
     data = json.loads(batch_path.read_text(encoding="utf-8"))
 
-    return apply_annotation_batch(
-        pkg,
-        data,
-        base_dir=batch_path.parent,
-        load_vocabularies=load_vocabularies,
-        replace_existing=replace_existing,
-    )
+    # A command of its own, around apply_annotation_batch's, so the edit-log
+    # row can name the file: the inner one, nested, writes no row.
+    with pkg.logged_command("apply_annotation_batch") as log_details:
+        result = apply_annotation_batch(
+            pkg,
+            data,
+            base_dir=batch_path.parent,
+            load_vocabularies=load_vocabularies,
+            replace_existing=replace_existing,
+        )
+
+        log_details["batch"] = batch_path.name
+        log_details.update(_batch_log_details(result, replace_existing))
+
+    return result
+
+
+def _batch_log_details(
+    result: BatchImportResult,
+    replace_existing: bool,
+) -> dict[str, Any]:
+    """A batch's own fields in its edit-log row."""
+    return {
+        "replace_existing": replace_existing,
+        "annotations": result.annotation_count,
+        "memberships": result.membership_count,
+        "value_fields": result.value_field_count,
+        "path_segments": result.path_segment_count,
+        "created_city_objects": result.created_city_object_count,
+    }
 
 
 def apply_annotation_batch(
@@ -151,6 +174,11 @@ def apply_annotation_batch(
     empty is filled, a column already holding something else raises. They are
     not conditional on "create_missing_city_objects", since an object that is
     already there is exactly the case that flag does not cover.
+
+    Recorded in usap_edit_log as one row, apply_annotation_batch, with the
+    result's counts (and the file's name, from apply_annotation_batch_file);
+    with pkg.detailed_log on, each write is recorded as well (see
+    USAPPackage.logged_command).
     """
     base_path = Path(base_dir)
 
@@ -175,7 +203,7 @@ def apply_annotation_batch(
 
     # One transaction for the whole batch, vocabularies included, so a
     # failing annotation does not leave half-seeded vocabularies behind.
-    with pkg.transaction():
+    with pkg.logged_command("apply_annotation_batch") as log_details:
         if load_vocabularies:
             for vocab in vocabularies:
                 if not isinstance(vocab, str):
@@ -204,6 +232,8 @@ def apply_annotation_batch(
             result.path_segment_count += annotation_result.path_segment_count
 
         result.created_city_object_count = len(result.created_city_object_uids)
+
+        log_details.update(_batch_log_details(result, replace_existing))
 
     return result
 

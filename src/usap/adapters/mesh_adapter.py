@@ -241,7 +241,9 @@ def _write_mesh_registration(
 
     parts: list[MeshPartRegistration] = []
 
-    with pkg.transaction():
+    # One edit-log row for the file, whichever of the two entry points wrote
+    # it (see USAPPackage.logged_command).
+    with pkg.logged_command("register_mesh_asset") as log_details:
         asset_id = pkg.register_asset(
             uri=uri if uri is not None else str(path),
             asset_kind="mesh",
@@ -310,6 +312,14 @@ def _write_mesh_registration(
 
         if not parts:
             raise ValueError(f"No mesh parts with faces were registered for: {path}")
+
+        log_details.update(
+            mesh=path.name,
+            asset_id=asset_id,
+            representation_name=representation_name,
+            parts=len(parts),
+            faces=total_face_count,
+        )
 
     return MeshRegistrationResult(
         asset_id=asset_id,

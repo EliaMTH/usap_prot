@@ -23,7 +23,7 @@ from .domain_vocab import (
     seed_vocabulary_file,
 )
 from .errors import USAPError
-from .geopackage import epsg_from_wkt, set_package_srs
+from .geopackage import USAP_FEATURES_LAYER, epsg_from_wkt, set_package_srs
 
 
 # Every key each block of a project config understands. A config is written by
@@ -60,6 +60,7 @@ def build_project_package_from_file(
     *,
     overwrite: bool = True,
     update: bool = False,
+    detailed_log: bool = False,
 ) -> ProjectBuildResult:
     path = Path(config_path)
 
@@ -73,6 +74,8 @@ def build_project_package_from_file(
         base_dir=path.parent,
         overwrite=overwrite,
         update=update,
+        detailed_log=detailed_log,
+        config_path=path,
     )
 
 
@@ -82,6 +85,8 @@ def build_project_package(
     base_dir: str | Path = ".",
     overwrite: bool = True,
     update: bool = False,
+    detailed_log: bool = False,
+    config_path: str | Path | None = None,
 ) -> ProjectBuildResult:
     """
     Build (or, with update=True, extend) a USAP package from a JSON config.
@@ -108,6 +113,14 @@ def build_project_package(
     for 'annotation_batches' built a package with no annotations at all, exit
     code 0 and a clean validation report. Keys beginning with '_' are ignored,
     the usual place to put comments in JSON.
+
+    The build is recorded in usap_edit_log as one row, build_project_package
+    (update_project_package with update=True), holding the SDK and profile
+    versions, the package IRI, the config file's name, the CRS, the
+    validation level, the package's totals after the build, and how many
+    writes of each kind it made. detailed_log=True records each of those
+    writes as well. config_path is the file the config was read from, for
+    that row; build_project_package_from_file passes it.
     """
     base_path = Path(base_dir)
 
@@ -138,12 +151,19 @@ def build_project_package(
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     if update:
-        pkg_context = USAPPackage.open(db_path)
+        pkg_context = USAPPackage.open(db_path, detailed_log=detailed_log)
     else:
+        # Without the link categories: create() would record them in a row
+        # of their own, and the build registers them itself, in its own
+        # transaction, so the build is the package's one edit-log row. A
+        # failed build deletes the file, so the package is never seen
+        # without them.
         pkg_context = USAPPackage.create(
             db_path,
             schema_path=schema_path,
             overwrite=overwrite,
+            default_relationship_types=False,
+            detailed_log=detailed_log,
         )
 
     config_srs_id = config.get("srs_id")
@@ -154,8 +174,19 @@ def build_project_package(
             # One transaction around every step: the package is only ever
             # observable as "before this build" or "after it succeeded".
             # transaction() is re-entrant, so the inner per-step blocks
-            # become no-ops and commit with this one.
-            with pkg.transaction():
+            # become no-ops and commit with this one. logged_command opens
+            # it, and records the whole build as one edit-log row: each step
+            # below is a command of its own when called alone, and nested
+            # here writes no row.
+            with pkg.logged_command(
+                "update_project_package" if update else "build_project_package"
+            ) as log_details:
+                # Before anything that declares a link category (a config
+                # entry, an ontology): a declaration replaces a default, so
+                # the defaults must already be there, as create() leaves them.
+                if not update:
+                    pkg.register_default_relationship_types()
+
                 # Declared package CRS wins and is set before registration so
                 # extent blobs are encoded with it from the start.
                 if config_srs_id is not None:
@@ -226,6 +257,16 @@ def build_project_package(
                         f"{formatted}"
                     )
 
+                log_details.update(
+                    _build_log_details(
+                        pkg,
+                        config_path=config_path,
+                        validation_level=validation_level,
+                        batch_count=len(batch_results),
+                        accepted_concept_count=concept_count,
+                    )
+                )
+
             if manifest_path is not None:
                 manifest = _build_manifest(
                     pkg,
@@ -258,6 +299,60 @@ def build_project_package(
         accepted_concept_count=concept_count,
         batches=batch_results,
     )
+
+
+def _build_log_details(
+    pkg: USAPPackage,
+    *,
+    config_path: str | Path | None,
+    validation_level: str,
+    batch_count: int,
+    accepted_concept_count: int,
+) -> dict[str, Any]:
+    """
+    The build's own fields in its edit-log row (logged_command adds the SDK
+    version and the write counts).
+
+    Totals are the package's after the build, not this run's: for a fresh
+    build the two are the same, and for an update the package is what a
+    reader of the log wants to know about. The writes this run made are in
+    the row's "operations". So is the CRS: the extents layer's, whether the
+    config declared it or the LAS files agreed on it (-1: undefined).
+    """
+    profile = pkg.conn.execute(
+        "SELECT profile_version FROM usap_profile WHERE profile_id = 1"
+    ).fetchone()
+
+    layer = pkg.conn.execute(
+        "SELECT srs_id FROM gpkg_contents WHERE table_name = ?",
+        (USAP_FEATURES_LAYER,),
+    ).fetchone()
+
+    assets = {
+        row["asset_kind"]: int(row["n"])
+        for row in pkg.conn.execute(
+            "SELECT asset_kind, COUNT(*) AS n FROM usap_asset GROUP BY asset_kind"
+        )
+    }
+
+    def count(table: str) -> int:
+        return int(pkg.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    return {
+        "profile_version": profile["profile_version"] if profile else None,
+        "package_iri": pkg.get_package_iri(),
+        "config": Path(config_path).name if config_path is not None else None,
+        "srs_id": layer["srs_id"] if layer else None,
+        "validation_level": validation_level,
+        "annotation_batches": batch_count,
+        "package_totals": {
+            "accepted_concepts": accepted_concept_count,
+            "city_objects": count("usap_city_object"),
+            "annotations": count("usap_annotation"),
+            "las_assets": assets.get("pointcloud", 0),
+            "mesh_assets": assets.get("mesh", 0),
+        },
+    }
 
 
 def _seed_config_vocabularies(

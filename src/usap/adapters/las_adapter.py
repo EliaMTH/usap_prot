@@ -132,7 +132,8 @@ def register_las_asset(
     # the project builder (or set_package_srs), not here.
     srs_id = epsg_from_wkt(crs_wkt)
 
-    with pkg.transaction():
+    # One edit-log row for the file (see USAPPackage.logged_command).
+    with pkg.logged_command("register_las_asset") as log_details:
         if srs_id is not None:
             ensure_srs_row(pkg.conn, srs_id, definition_wkt=crs_wkt)
 
@@ -162,6 +163,13 @@ def register_las_asset(
             # reordering exports break this, which is exactly why the
             # convention is recorded rather than assumed.
             indexing_profile="usap:las-point-record-order-v1",
+        )
+
+        log_details.update(
+            las=path.name,
+            asset_id=asset_id,
+            point_count=point_count,
+            srs_id=srs_id,
         )
 
     return LASRegistrationResult(

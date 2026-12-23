@@ -20,9 +20,18 @@ def main() -> None:
         action="store_true",
     )
 
+    parser.add_argument(
+        "--detailed-log",
+        action="store_true",
+        help=(
+            "Record every write in the package's edit log (usap_edit_log), "
+            "not only one summary row for the whole batch."
+        ),
+    )
+
     args = parser.parse_args()
 
-    with USAPPackage.open(args.db) as pkg:
+    with USAPPackage.open(args.db, detailed_log=args.detailed_log) as pkg:
         result = apply_annotation_batch_file(
             pkg,
             args.batch_json,

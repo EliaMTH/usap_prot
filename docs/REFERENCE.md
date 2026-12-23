@@ -1113,6 +1113,76 @@ batches — pass `--update` (Python: `build_project_package_from_file(path,
 update=True)`). Registration is idempotent, and in update mode batches run
 with `replace_existing=True`.
 
+### The edit log
+
+Every package keeps an edit log, the `usap_edit_log` table. A method called on
+its own — `pkg.create_annotation(...)`, `pkg.register_asset(...)` — records one
+row, as it always has. A **command** records **one row for everything it did**:
+
+| Command | Row (`operation`) | Its own fields in `details_json` |
+|---|---|---|
+| `build_project_package` | `build_project_package`, or `update_project_package` with `update=True` | `profile_version`, `package_iri`, `config` (file name), `srs_id`, `validation_level`, `annotation_batches`, `package_totals` |
+| `create_synthetic_package` | `create_synthetic_package` | `package_iri`, `building_count`, `annotation_count`, `total_face_count` |
+| `apply_annotation_batch`, `apply_annotation_batch_file` | `apply_annotation_batch` | `batch` (file name, from `_file`), `replace_existing`, `annotations`, `memberships`, `value_fields`, `path_segments`, `created_city_objects` |
+| `import_citygml_semantics` | `import_citygml_semantics` | `citygml`, `citygml_version`, `asset_id`, `graph_name`, `city_objects`, `relationships`, `unresolved_targets` |
+| `register_las_asset` | `register_las_asset` | `las`, `asset_id`, `point_count`, `srs_id` |
+| `register_mesh_asset`, `register_mesh_asset_with_geometries` | `register_mesh_asset` | `mesh`, `asset_id`, `representation_name`, `parts`, `faces` |
+| `seed_vocabulary_file`, `load_citygml_schema`, `load_ontology`, `load_vocabulary_folder` | the function's name | the file or folder name, the scheme, and what it added |
+
+Every command row also carries `usap_version` (the SDK that ran it),
+`detailed_log`, and `operations`: how many writes of each kind the command
+made. A build of the test project:
+
+```json
+{
+  "usap_version": "0.6.4",
+  "detailed_log": false,
+  "profile_version": "0.6.0",
+  "package_iri": "urn:uuid:326c8bf3-9c1d-40a2-9cae-3d4a40143b91",
+  "config": "project.json",
+  "srs_id": -1,
+  "validation_level": "deep",
+  "annotation_batches": 1,
+  "package_totals": {"accepted_concepts": 66, "city_objects": 3,
+                     "annotations": 1, "las_assets": 1, "mesh_assets": 0},
+  "operations": {"register_default_relationship_types": 1,
+                 "create_semantic_class": 66, "register_asset": 2,
+                 "create_city_object": 3, "link_city_objects": 2,
+                 "register_asset_part": 1, "create_annotation": 1,
+                 "create_assessment": 1, "replace_annotation_membership": 1}
+}
+```
+
+- `package_totals` are the package's after the build, so an update row
+  describes the package it left; what that run wrote is in `operations`.
+- A command run **by another** writes no row of its own: a build that imports
+  CityGML and applies three batch files is one row, not five.
+- A command that **changed nothing** writes no row. Seeding is meant to be
+  re-run on every open (`load_vocabulary_folder`), and an unchanged re-run
+  must not grow the log.
+- The row is written in the command's **transaction**: a command that fails
+  leaves neither its writes nor its row.
+- A fresh build is the package's **only** row. `USAPPackage.create()` alone
+  records the CityGML 3.0 link defaults in a row of their own; the build
+  registers them inside its own command instead.
+
+**The detailed log** records each write as well, ahead of the command's row
+— a row per object, edge, annotation and membership, as every command wrote
+before 0.6.4. It is off by default. Turn it on with `--detailed-log`
+(`examples/build_project_package.py`, `examples/apply_annotation_batch.py`),
+or in Python with `detailed_log=True` on `build_project_package` /
+`build_project_package_from_file`, `create_synthetic_package`, or
+`USAPPackage.create` / `USAPPackage.open`, which sets `pkg.detailed_log` for
+every command then run on that package.
+
+A command of your own records itself the same way:
+
+```python
+with pkg.logged_command("my_import") as details:
+    ...                                   # any SDK writes
+    details["source"] = path.name         # your fields in the row
+```
+
 To see which concepts a built package accepts — optionally filtered — point
 the concept lister at it (each line shows local name, CityGML vs ADE/custom,
 `used:N`/`unused`, scheme, and full `class_uri`):

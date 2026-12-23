@@ -80,6 +80,9 @@ def seed_vocabulary_file(
 
     The file is seeded in one transaction: a concept that fails leaves nothing
     of the file written, so re-running after the fix starts from clean.
+
+    Recorded in usap_edit_log as one row, seed_vocabulary_file, and none when
+    the file added or filled in nothing (see USAPPackage.logged_command).
     """
     vocab_path = Path(path)
 
@@ -112,7 +115,7 @@ def seed_vocabulary_file(
     # minutes for a few hundred concepts on a slow disk. It also makes the file
     # all or nothing. transaction() is re-entrant: callers already inside one
     # see no change.
-    with pkg.transaction():
+    with pkg.logged_command("seed_vocabulary_file") as log_details:
         # Created in the order given by the file: parents before children.
         for item in concepts:
             if not isinstance(item, dict):
@@ -160,6 +163,13 @@ def seed_vocabulary_file(
 
             by_name[local_name] = class_id
             by_uri[class_uri] = class_id
+
+        log_details.update(
+            vocabulary=vocab_path.name,
+            scheme=scheme,
+            scheme_version=scheme_version,
+            concepts=len(by_uri),
+        )
 
     return VocabularyResult(by_name=by_name, by_uri=by_uri)
 
@@ -257,8 +267,9 @@ def load_citygml_schema(
     class_ids: dict[tuple[str, str], int] = {}
 
     # One transaction for every concept, as in seed_vocabulary_file: one
-    # commit instead of one per concept, and all or nothing.
-    with pkg.transaction():
+    # commit instead of one per concept, and all or nothing. Recorded as one
+    # edit-log row (see USAPPackage.logged_command).
+    with pkg.logged_command("load_citygml_schema") as log_details:
         for element in _parents_first(elements):
             parent_class_id = None
 
@@ -287,6 +298,13 @@ def load_citygml_schema(
             # certainty use the class_uri. resolve_semantic_class raises on a
             # genuine ambiguity.
             by_name.setdefault(element.local_name, class_id)
+
+        log_details.update(
+            schema=root_path.name,
+            scheme=scheme,
+            scheme_version=scheme_version,
+            concepts=len(by_uri),
+        )
 
     return VocabularyResult(by_name=by_name, by_uri=by_uri)
 
@@ -800,12 +818,25 @@ def load_ontology(
             f"USAP reads RDF/XML only: {sorted(_RDFXML_SUFFIXES)}."
         )
 
-    return _register_ontology_facts(
-        pkg,
-        facts,
-        scheme=scheme,
-        scheme_version=scheme_version,
-    )
+    # One edit-log row for the file (see USAPPackage.logged_command).
+    with pkg.logged_command("load_ontology") as log_details:
+        result = _register_ontology_facts(
+            pkg,
+            facts,
+            scheme=scheme,
+            scheme_version=scheme_version,
+        )
+
+        log_details.update(
+            ontology=ontology_path.name,
+            scheme=scheme,
+            scheme_version=scheme_version,
+            relationship_types=len(result.relationship_types),
+            categorised=result.categorised,
+            concepts=len(result.concepts),
+        )
+
+    return result
 
 
 # What each suffix in a configuration folder means. .xsd is a CityGML schema
@@ -923,10 +954,14 @@ def load_vocabulary_folder(
     The whole folder loads in one transaction. A file that fails leaves
     nothing of the folder written -- not even what the files before it loaded
     -- so a corrected folder re-runs from clean; on a package already seeded
-    the transaction writes nothing and costs one empty BEGIN/COMMIT. Because a
-    failure undoes everything, the error names the file it came from (the
-    schema folder, for the .xsd files, which load as one set), with its type
-    unchanged and the original exception as __cause__.
+    the transaction writes nothing -- no edit-log row either -- and costs one
+    empty BEGIN/COMMIT. Because a failure undoes everything, the error names
+    the file it came from (the schema folder, for the .xsd files, which load
+    as one set), with its type unchanged and the original exception as
+    __cause__.
+
+    A folder that changed something is recorded in usap_edit_log as one row,
+    load_vocabulary_folder (see USAPPackage.logged_command).
     """
     folder = Path(path)
 
@@ -956,8 +991,9 @@ def load_vocabulary_folder(
     schemas = [item for item in files if item.suffix.lower() == ".xsd"]
 
     # One transaction for the whole folder: see the docstring. Each loader runs
-    # inside _errors_name, so whichever file fails is named in the error.
-    with pkg.transaction():
+    # inside _errors_name, so whichever file fails is named in the error. One
+    # edit-log row for the folder too; the loaders, nested, write none.
+    with pkg.logged_command("load_vocabulary_folder") as log_details:
         if schemas:
             # One call for the whole tree: see the docstring on cross-module
             # substitutionGroup resolution. Its errors name the folder.
@@ -983,5 +1019,11 @@ def load_vocabulary_folder(
             if item.suffix.lower() == ".json":
                 with _errors_name(item):
                     results[item.name] = seed_vocabulary_file(pkg, item)
+
+        log_details.update(
+            folder=folder.name,
+            files=len(files),
+            scheme_version=scheme_version,
+        )
 
     return results

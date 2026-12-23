@@ -130,6 +130,13 @@ CONFIDENCE_RANGE = (0.0, 1.0)
 # rule.
 CURRENT_PROFILE_VERSION = "0.6.0"
 
+# The SDK version: pyproject.toml's `version`, repeated here because the
+# examples and the tests run from a checkout, where no installed metadata
+# exists to read it from (a test checks that the two agree). Recorded in the
+# edit-log row of every command (USAPPackage.logged_command), so a package
+# says which build of USAP wrote it.
+USAP_VERSION = "0.6.4"
+
 # Only packages written by a profile version this build understands can be
 # opened; there is no migration path yet, so opening a newer one would
 # silently misread it.
